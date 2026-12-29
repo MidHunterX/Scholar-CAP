@@ -13,6 +13,7 @@ import glob         # Finding files with extensions
 import pdfplumber   # PDF parsing
 import tabulate     # CLI Table Borders
 import config as cfg
+import sanitize     # Account number / IFSC clean up helpers (stdlib only)
 var = cfg.initVarCommon()
 
 
@@ -561,6 +562,8 @@ def normalizeStudentData(student_data):
     }
     """
     ifsc_dataset = var["ifsc_dataset"]
+    ifsc_index = None  # built lazily, only when a mistyped IFSC shows up
+    corrected_ifsc = []  # (mistyped, corrected) pairs for the review summary
     i = 0
     data = {}
     for _, value in student_data.items():
@@ -578,6 +581,17 @@ def normalizeStudentData(student_data):
         # Normalizing Standard standard to Int variant
         standard = convertStdToNum(standard)
 
+        # Fix a mistyped IFSC code using the closest match (Levenshtein
+        # distance) inside the same bank. Ambiguous matches are left alone.
+        if ifsc not in ifsc_dataset:
+            if ifsc_index is None:
+                ifsc_index = sanitize.build_ifsc_index(ifsc_dataset)
+            closest_ifsc = sanitize.find_closest_ifsc(
+                ifsc, ifsc_dataset, index=ifsc_index)
+            if closest_ifsc:
+                corrected_ifsc.append((ifsc, closest_ifsc))
+                ifsc = closest_ifsc
+
         # Normalizing Branch from IFSC using RazorPay Dataset
         rbi_branch = getBranchFromIfsc(ifsc, ifsc_dataset)
 
@@ -588,6 +602,13 @@ def normalizeStudentData(student_data):
         # Extracted data
         data[i] = name, standard, ifsc, acc_no, holder, branch
         i = i + 1
+
+    # Auto corrected codes must be reviewed by a human before any payout
+    if corrected_ifsc:
+        print("⚠️ IFSC codes were auto-corrected, please verify them before "
+              "generating the NEFT output:")
+        for mistyped, corrected in corrected_ifsc:
+            print(f"   {mistyped} -> {corrected}")
 
     return data
 
@@ -723,8 +744,10 @@ def cleanStudentData(student_data):
         branch = convertParagraphToLine(branch)
 
         # Cleaning up important data
-        acc_no = str(acc_no).strip()
-        ifsc = str(ifsc).strip()
+        # Account numbers arrive in many natural styles ("1234 5678",
+        # "1234-5678", "A/C: 1234..."), so only the digits are kept.
+        acc_no = sanitize.normalize_account_number(acc_no)
+        ifsc = sanitize.normalize_ifsc(ifsc)
         name = name.strip()
         holder = holder.strip()
 
